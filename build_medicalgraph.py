@@ -6,10 +6,10 @@
 
 import argparse
 import json
-import os
 import time
 from collections import Counter
 from dataclasses import dataclass
+from pathlib import Path
 
 from graph_connection import connect_graph
 
@@ -28,8 +28,8 @@ class RelationshipSpec:
 
 class MedicalGraph:
     def __init__(self):
-        cur_dir = '/'.join(os.path.abspath(__file__).split('/')[:-1])
-        self.data_path = os.path.join(cur_dir, 'data/medical.json')
+        # Relative to this file, so the import works from any directory and on any OS.
+        self.data_path = str(Path(__file__).resolve().parent / 'data' / 'medical.json')
         self.g = connect_graph()
 
     '''读取文件，返回节点行和关系定义'''
