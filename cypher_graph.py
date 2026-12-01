@@ -80,6 +80,26 @@ _DATABASE_STATUS_QUERY = (
 )
 
 
+def _clean(text: str) -> str:
+    """First line of a message without control characters, capped for model and terminal use."""
+    line = ''.join(' ' if not char.isprintable() else char for char in text.split('\n', 1)[0])
+    line = ' '.join(line.split())
+    return line if len(line) <= 160 else line[:160] + '…'
+
+
+def _public_reason(error) -> str:
+    """Why a graph query failed, phrased so that the model can correct its next attempt."""
+    if isinstance(error, Neo4jError):
+        if 'Terminated' in error.code or 'terminated' in error.message:
+            return '查询超时（5 秒），请简化查询'
+        # Hydrated server errors carry the message in `.message`; locally raised ones in `args`.
+        text = error.message if not error.args else str(error.args[0])
+        return f'{error.code or "Neo4jError"}：{_clean(text)}'
+    if isinstance(error, (DriverError, OSError)):
+        return '无法连接图谱'
+    return _clean(str(error)) or type(error).__name__
+
+
 def _bounded_query(cypher: str) -> str:
     """Filter the supported syntax; Neo4j remains responsible for parsing it."""
     if type(cypher) is not str or len(cypher) > _MAX_QUERY_CHARS or not cypher.strip():
@@ -259,9 +279,28 @@ class CypherGraph:
                             truncated = True
                             break
                         rows.append(row)
-        except (DriverError, Neo4jError, OSError, ValueError):
-            raise GraphQueryError('Neo4j 无法执行此只读 Cypher 查询。') from None
+        except (DriverError, Neo4jError, OSError, ValueError) as error:
+            raise GraphQueryError(f'图谱查询执行失败：{_public_reason(error)}') from None
         return {'rows': rows, 'truncated': truncated, 'executed_cypher': cypher}
+
+    def read(self, cypher: str, parameters: dict, *, max_rows: int = 200) -> list:
+        """Run application-owned Cypher: constants written in this codebase, never model output.
+
+        Skips the model-facing syntax filter but keeps every server-side guard:
+        the read-only check, the transaction timeout and a row cap.
+        """
+        self.ensure_read_only()
+        rows = []
+        try:
+            with self._driver.session(database=self._database, default_access_mode=READ_ACCESS) as session:
+                with session.begin_transaction(timeout=_TIMEOUT) as tx:
+                    for record in tx.run(cypher, parameters=parameters):
+                        if len(rows) == max_rows:
+                            break
+                        rows.append(dict(record))
+        except (DriverError, Neo4jError, OSError, ValueError) as error:
+            raise GraphQueryError(f'图谱查询执行失败：{_public_reason(error)}') from None
+        return rows
 
     def close(self):
         self._driver.close()

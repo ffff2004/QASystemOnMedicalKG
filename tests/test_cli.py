@@ -1,6 +1,8 @@
 import io
 import json
 import os
+import re
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -8,7 +10,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
+import openai
+
 from chatbot_graph import main
+from support import Terminal, assert_private, chunk, search_call, slow, slow_stream, streaming
 
 
 def completion(content, *, calls=None, reasoning='模拟推理', finish_reason='stop'):
@@ -94,6 +100,7 @@ class CLITest(unittest.TestCase):
             self.assertEqual(request['completion_tokens'], 10)
             self.assertEqual(request['prompt_cache_hit_tokens'], 20)
             self.assertEqual(request['prompt_cache_miss_tokens'], 10)
+            self.assertEqual(request['reasoning_content'], '模拟推理')
 
     def run_agent(self, flags, *responses, questions=(), effort='low'):
         client = MagicMock()
@@ -127,7 +134,7 @@ class CLITest(unittest.TestCase):
             source_events = events(source)
             self.assertEqual([e['event'] for e in source_events], ['header', 'turn', 'reset', 'turn', 'turn'])
             self.assertEqual(source_events[3]['status'], 'failed')
-            self.assertEqual(source.stat().st_mode & 0o077, 0)
+            assert_private(self, source)
 
             code, stdout, stderr, requests, n_queries = self.run_agent(
                 ['--resume', str(source), '--record', str(output), '--question', '继续追问'],
@@ -267,3 +274,173 @@ class CLITest(unittest.TestCase):
             self.assertEqual(request['reasoning_content'], '中止前的推理原文。 ')
             self.assertEqual(request['prompt_cache_hit_tokens'], 20)
             self.assertEqual(request['prompt_cache_miss_tokens'], 10)
+
+
+PLAN = '{"queries":[{"cypher":"MATCH (d:Disease) RETURN d.name AS disease", "parameters":{}}]}'
+
+
+class StyledCLITest(unittest.TestCase):
+    def run_cli(self, flags, create, questions=(), candidates=()):
+        graph, client = MagicMock(), MagicMock()
+        graph.query.return_value = {
+            'rows': [{'disease': '乳腺癌'}], 'truncated': False,
+            'executed_cypher': 'MATCH (d:Disease) RETURN d.name AS disease\nLIMIT 101',
+        }
+        graph.read.return_value = [{'name': name, 'label': label} for name, label in candidates]
+        client.__enter__.return_value = client
+        client.chat.completions.create.side_effect = create
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, {'DEEPSEEK_API_KEY': 'offline-test', 'DEEPSEEK_REASONING_EFFORT': 'low'}),
+            patch('chatbot_graph.CypherGraph', return_value=graph),
+            patch('chatbot_graph.OpenAI', return_value=client),
+            patch('builtins.input', side_effect=[*questions, EOFError]),
+            redirect_stdout(stdout), redirect_stderr(stderr),
+        ):
+            code = main(flags)
+        calls = client.chat.completions.create.call_args_list
+        return (code, stdout.getvalue(), stderr.getvalue(),
+                [call.kwargs for call in calls], graph.read.call_args_list)
+
+    def test_without_styling_the_output_is_unchanged(self):
+        for flags in ([], ['--style', 'never'], ['--style', 'auto']):
+            with self.subTest(flags=flags):
+                code, out, err, requests, _ = self.run_cli(
+                    ['--question', '查一个疾病名称', *flags],
+                    streaming(completion(PLAN), completion('这是最终答案。')))
+                self.assertEqual((code, out, err), (0, '这是最终答案。\n', ''))
+                self.assertNotIn('stream', requests[1])
+
+    def test_styled_progress_goes_to_stderr_and_stdout_stays_the_bare_answer(self):
+        code, out, err, requests, _ = self.run_cli(
+            ['--question', '查一个疾病名称', '--style', 'always'],
+            streaming(completion(PLAN), completion('这是最终答案。')))
+        self.assertEqual(code, 0)
+        self.assertEqual(out, '这是最终答案。\n')
+        for expected in ('\x1b[2m· 正在理解问题\x1b[0m', '\x1b[2m· 正在查询图谱\x1b[0m',
+                         '\x1b[2m· 正在组织回答\x1b[0m', '1 次图谱查询', '0 次实体搜索'):
+            self.assertIn(expected, err)
+        self.assertNotIn('医疗知识图谱问答', err)  # a one-shot question gets no banner
+        self.assertIs(requests[1]['stream'], True)  # the answer is streamed from the API
+        # The summary's elapsed time is measured from the start of the turn, not from process start.
+        self.assertLess(float(re.search(r'· ([\d.]+) 秒', err)[1]), 60)
+
+    def test_interactive_styling_shows_a_banner_a_summary_and_role_labels(self):
+        code, out, err, _, _ = self.run_cli(
+            ['--mode', 'agent', '--style', 'always'],
+            streaming(completion(None, calls=[graph_call()]), completion('已查到证据。')), questions=['首问'])
+        self.assertEqual(code, 0)
+        self.assertEqual(out, '已查到证据。\n')
+        self.assertIn('医疗知识图谱问答', err)
+        self.assertIn('只读', err)
+        self.assertIn('/reset', err)
+        self.assertIn('\x1b[1;36m你\x1b[0m', err)
+        self.assertEqual(err.count('1 次图谱查询'), 1)
+
+    def test_a_specific_model_error_is_reported_as_is(self):
+        error = openai.AuthenticationError(
+            'Authentication Fails',
+            response=httpx.Response(401, request=httpx.Request('POST', 'https://api.deepseek.com/x')), body=None)
+        for style in ([], ['--style', 'always']):
+            with self.subTest(style=style):
+                code, out, err, _, _ = self.run_cli(['--question', '查一个疾病名称', *style], error)
+                self.assertEqual(code, 1)
+                self.assertEqual(out, '')
+                self.assertIn('问答失败：DeepSeek API 密钥无效，请检查 .env 中的 DEEPSEEK_API_KEY。', err)
+
+    def test_show_cypher_traces_entity_searches_too(self):
+        code, out, err, _, reads = self.run_cli(
+            ['--mode', 'agent', '--question', '腰疼是什么病的症状', '--show-cypher'],
+            streaming(completion(None, calls=[search_call('search-1', '腰疼')]), completion(None, calls=[graph_call()]),
+                      completion('答案。')), candidates=[('腰痛', 'Symptom')])
+        self.assertEqual((code, out), (0, '答案。\n'))
+        self.assertIn('[搜索] 腰疼 → 腰痛(症状)', err)
+        self.assertTrue(reads)
+
+    def test_styling_survives_a_styled_refusal_that_was_never_streamed(self):
+        # "未找到足够的图谱证据" is produced by the app, not streamed by the model.
+        code, out, err, _, _ = self.run_cli(
+            ['--mode', 'agent', '--question', '未经查询的回答', '--style', 'always'],
+            streaming(completion('我猜是感冒'), completion('不应被请求。')))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count('未找到足够的图谱证据'), 1)
+        self.assertIn('未找到足够的图谱证据', out)
+
+
+class TerminalCLITest(unittest.TestCase):
+    """Run the CLI with stdout and stderr on one terminal screen, as a person has it."""
+
+    def in_terminal(self, flags, create, rows=None):
+        graph, client = MagicMock(), MagicMock()
+        graph.query.return_value = {
+            "rows": [{"disease": "乳腺癌"}] if rows is None else rows, "truncated": False,
+            "executed_cypher": "MATCH (d:Disease) RETURN d.name AS disease\nLIMIT 101",
+        }
+        graph.read.return_value = []
+        client.__enter__.return_value = client
+        client.chat.completions.create.side_effect = create
+        screen = Terminal()
+        questions = iter(["查一个疾病名称"])
+
+        def typed():
+            try:
+                question = next(questions)
+            except StopIteration:
+                raise EOFError
+            screen.write(question + "\n")  # a terminal echoes what was typed
+            return question
+
+        with (
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": "offline-test", "DEEPSEEK_REASONING_EFFORT": "low"}),
+            patch("chatbot_graph.CypherGraph", return_value=graph),
+            patch("chatbot_graph.OpenAI", return_value=client),
+            patch("builtins.input", typed),
+            patch.object(sys, "stdout", screen), patch.object(sys, "stderr", screen),
+        ):
+            code = main(flags)
+        return code, screen.screen()
+
+    def lines(self, screen):
+        return [line.strip() for line in screen.split("\n") if line.strip()]
+
+    def test_the_streamed_answer_survives_the_progress_line(self):
+        create = slow_stream(completion(PLAN), "这是", "最终", "答案。")
+        code, screen = self.in_terminal([], create)
+        self.assertEqual(code, 0)
+        self.assertIn("这是最终答案。", self.lines(screen))
+        self.assertTrue(any(line.endswith("1 次图谱查询 · 0 次实体搜索 · 0.9 秒") or "1 次图谱查询" in line for line in self.lines(screen)), screen)
+
+    def test_an_answer_that_was_never_streamed_survives(self):
+        # Nothing is streamed when no query returns a row: the app prints its own refusal.
+        create = streaming(completion(PLAN), completion('{"queries":[]}'))
+        code, screen = self.in_terminal([], create, rows=[])
+        self.assertEqual(code, 0)
+        self.assertIn("未找到足够的图谱证据，无法回答这个问题。", self.lines(screen))
+
+    def test_an_error_message_survives(self):
+        error = openai.AuthenticationError(
+            "Authentication Fails",
+            response=httpx.Response(401, request=httpx.Request("POST", "https://api.deepseek.com/x")), body=None)
+        code, screen = self.in_terminal([], slow(lambda **request: raise_error(error)))
+        self.assertEqual(code, 0)
+        self.assertIn("问答失败：DeepSeek API 密钥无效，请检查 .env 中的 DEEPSEEK_API_KEY。", self.lines(screen))
+
+    def test_an_answer_cut_short_is_not_labelled_as_commentary(self):
+        # What arrived before the line went dead is an unfinished answer; a note calling it process
+        # commentary would tell the reader to disregard the one thing they can still read.
+        def create(**request):
+            if not request.get('stream'):
+                return completion(PLAN)
+            def pieces():
+                yield chunk(content='写了一半')
+                raise RuntimeError('connection reset')
+            return pieces()
+        code, screen = self.in_terminal([], create)
+        self.assertEqual(code, 0)
+        self.assertIn('写了一半', self.lines(screen))
+        self.assertIn('问答失败：回答被中断，请重试。', self.lines(screen))
+        self.assertNotIn('过程说明', screen)
+
+
+def raise_error(error):
+    raise error
